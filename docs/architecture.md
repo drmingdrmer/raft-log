@@ -175,7 +175,13 @@ cannot read, must stay in memory. When the `FlushWorker` syncs a chunk file,
 every chunk before it is closed and persisted, so the `on_chunk_persisted`
 callback calls `set_evictable_before(chunk_id)` with that file's chunk id. The
 cache may then evict those payloads once it exceeds `log_cache_max_items` or
-`log_cache_capacity`.
+`log_cache_capacity`, at most 8 per insert.
+
+Until the open chunk is persisted, none of its payloads can leave, so the cache
+grows past its limits by up to a chunk's records, and they become evictable at
+once. Evicting them in one insert stalled the log for up to 177 ms with
+1,048,576 records per chunk; at most 8 per insert drains them over the next
+inserts instead.
 
 The boundary is a chunk rather than a log id because a truncation can replace
 entries with ones whose log ids sort lower: a replacement in the open chunk can

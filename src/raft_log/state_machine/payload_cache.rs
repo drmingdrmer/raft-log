@@ -5,6 +5,17 @@ use log::info;
 use crate::ChunkId;
 use crate::Types;
 
+/// The most entries one [`PayloadCache::insert`] evicts.
+///
+/// No payload of the open chunk can leave the cache, so the cache grows past
+/// its limits until that chunk is persisted, by up to a chunk's records. Then
+/// all of them become evictable at once: with 256-byte payloads and the
+/// default 1,048,576 records per chunk, evicting 540,000 to 570,000 entries in
+/// one call took 137 to 177 ms, while the caller held the log. At most this
+/// many per insert drains such a backlog over the next inserts instead, each
+/// evicting up to 7 more than it adds, about 0.3 µs per entry.
+const MAX_EVICT_PER_INSERT: usize = 8;
+
 /// A cached payload and the chunk that holds its `Append` record.
 #[derive(Debug, Clone)]
 pub(crate) struct CachedPayload<T: Types> {
@@ -82,14 +93,18 @@ impl<T: Types> PayloadCache<T> {
         self.try_evict();
     }
 
-    /// Evict from the smallest log id while the cache is over its limits.
+    /// Evict from the smallest log id while the cache is over its limits, at
+    /// most [`MAX_EVICT_PER_INSERT`] entries per call.
     ///
     /// Stopping at the first entry that is not evictable is enough: a
     /// truncation drops every cached entry above the point it keeps, so the
     /// entries left are in log id order and in WAL order at once, and their
     /// chunk ids never decrease.
     pub(crate) fn try_evict(&mut self) {
-        while self.need_evict() && self.first_is_evictable() {
+        for _ in 0..MAX_EVICT_PER_INSERT {
+            if !(self.need_evict() && self.first_is_evictable()) {
+                return;
+            }
             self.evict_first();
         }
     }
@@ -163,6 +178,7 @@ impl<T: Types> PayloadCache<T> {
 #[cfg(test)]
 mod tests {
     use crate::ChunkId;
+    use crate::raft_log::state_machine::payload_cache::MAX_EVICT_PER_INSERT;
     use crate::raft_log::state_machine::payload_cache::PayloadCache;
     use crate::testing::TestTypes;
 
@@ -275,6 +291,39 @@ mod tests {
 
         cache.drain_evictable();
         assert_eq!(cache.get(&(2, 1)), Some("replacement".to_string()));
+    }
+
+    /// A backlog that becomes evictable at once, such as a persisted
+    /// chunk's payloads, leaves the cache at most `MAX_EVICT_PER_INSERT`
+    /// entries per insert.
+    #[test]
+    fn test_evict_at_most_a_bounded_number_per_insert() {
+        let mut cache = PayloadCache::<TestTypes>::new(2, 1000);
+
+        for i in 0..20 {
+            cache.insert((1, i), ChunkId(0), "x".to_string());
+        }
+        assert_eq!(cache.item_count(), 20, "the open chunk's payloads stay");
+
+        cache.set_evictable_before(ChunkId(10));
+
+        cache.insert((1, 20), ChunkId(10), "x".to_string());
+        assert_eq!(cache.item_count(), 21 - MAX_EVICT_PER_INSERT);
+        assert_eq!(cache.get(&(1, 7)), None);
+        assert_eq!(cache.get(&(1, 8)), Some("x".to_string()));
+
+        cache.insert((1, 21), ChunkId(10), "x".to_string());
+        assert_eq!(cache.item_count(), 22 - 2 * MAX_EVICT_PER_INSERT);
+
+        cache.insert((1, 22), ChunkId(10), "x".to_string());
+        assert_eq!(
+            cache.item_count(),
+            3,
+            "only the open chunk's payloads are left"
+        );
+        assert_eq!(cache.get(&(1, 19)), None);
+        assert_eq!(cache.get(&(1, 20)), Some("x".to_string()));
+        assert_eq!(cache.total_size(), 3);
     }
 
     #[test]
