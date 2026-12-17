@@ -75,8 +75,8 @@ pub fn test_codec_without_corruption<D: Codec + PartialEq + Debug>(
     {
         let mut b = Vec::new();
         let n = v.encode(&mut b)?;
-        assert_eq!(n, b.len(), "output len, {}", &mes);
-        assert_eq!(b, encoded_bytes, "output data, {}", &mes);
+        assert_eq!(n, b.len(), "output len, {}", mes);
+        assert_eq!(b, encoded_bytes, "output data, {}", mes);
     }
 
     // Assert the input is correct
@@ -84,7 +84,7 @@ pub fn test_codec_without_corruption<D: Codec + PartialEq + Debug>(
     {
         let b = encoded_bytes.to_vec();
         let decoded = D::decode(&mut b.as_slice())?;
-        assert_eq!(v, &decoded, "decode, {}", &mes);
+        assert_eq!(v, &decoded, "decode, {}", mes);
     }
 
     Ok(())
