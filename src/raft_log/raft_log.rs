@@ -145,7 +145,7 @@ impl<T: Types> RaftLogWriter<T> for RaftLog<T> {
         // reaches the disk before any chunk file is unlinked. Without a sync
         // there is nothing to order against, so the removal keeps waiting.
         if sync && !self.removed_chunks.is_empty() {
-            let chunk_ids = self.removed_chunks.drain(..).collect::<Vec<_>>();
+            let chunk_ids = std::mem::take(&mut self.removed_chunks);
             self.wal.send_remove_chunks(chunk_ids)?;
         }
 
