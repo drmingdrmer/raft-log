@@ -5,16 +5,23 @@ use log::info;
 use crate::ChunkId;
 use crate::Types;
 
-/// The most entries one [`PayloadCache::insert`] evicts.
+/// The most entries one [`PayloadCache::insert`] evicts one by one.
 ///
 /// No payload of the open chunk can leave the cache, so the cache grows past
 /// its limits until that chunk is persisted, by up to a chunk's records. Then
 /// all of them become evictable at once: with 256-byte payloads and the
-/// default 1,048,576 records per chunk, evicting 540,000 to 570,000 entries in
-/// one call took 137 to 177 ms, while the caller held the log. At most this
-/// many per insert drains such a backlog over the next inserts instead, each
-/// evicting up to 7 more than it adds, about 0.3 µs per entry.
+/// default 1,048,576 records per chunk, evicting 540,000 to 570,000 entries
+/// one by one in one call took 137 to 177 ms, while the caller held the log.
+/// An insert that finds more than this many to evict evicts them at once with
+/// [`PayloadCache::evict_backlog`] instead.
 const MAX_EVICT_PER_INSERT: usize = 8;
+
+/// The fewest evicted entries [`PayloadCache::evict_backlog`] drops on a
+/// thread of its own; it drops fewer in place.
+///
+/// Dropping 870,000 entries with 300-byte payloads took 38 ms, about 44 ns
+/// each, so below this a thread costs about as much as the drop it saves.
+const DROP_ON_THREAD_MIN: usize = 1024;
 
 /// A cached payload and the chunk that holds its `Append` record.
 #[derive(Debug, Clone)]
@@ -93,8 +100,9 @@ impl<T: Types> PayloadCache<T> {
         self.try_evict();
     }
 
-    /// Evict from the smallest log id while the cache is over its limits, at
-    /// most [`MAX_EVICT_PER_INSERT`] entries per call.
+    /// Evict from the smallest log id while the cache is over its limits, one
+    /// by one up to [`MAX_EVICT_PER_INSERT`] entries, and the rest at once with
+    /// [`Self::evict_backlog`].
     ///
     /// Stopping at the first entry that is not evictable is enough: a
     /// truncation drops every cached entry above the point it keeps, so the
@@ -102,11 +110,62 @@ impl<T: Types> PayloadCache<T> {
     /// chunk ids never decrease.
     pub(crate) fn try_evict(&mut self) {
         for _ in 0..MAX_EVICT_PER_INSERT {
-            if !(self.need_evict() && self.first_is_evictable()) {
+            if !self.can_evict() {
                 return;
             }
             self.evict_first();
         }
+        if self.can_evict() {
+            self.evict_backlog();
+        }
+    }
+
+    /// Evict every entry that does not fit the limits, in one step.
+    ///
+    /// It walks back from the newest entry over the entries to keep: every
+    /// entry that is not evictable, and the newest evictable ones that fit
+    /// within `max_items` and `capacity` together with them. Evictable entries
+    /// form a prefix of the log id order, so the first one that does not fit
+    /// and all before it are evictable, and one `split_off()` takes them out.
+    /// Finding the split and splitting 870,000 of 970,000 entries off took
+    /// 0.6 ms. An evicted part of at least [`DROP_ON_THREAD_MIN`] entries is
+    /// dropped on a thread of its own, off the caller's thread.
+    fn evict_backlog(&mut self) {
+        let mut kept_size = 0;
+        let mut oldest_kept = None;
+
+        // Every entry before this one in the walk is kept, so its index is the
+        // number kept so far.
+        for (kept_items, (log_id, cached)) in
+            self.cache.iter().rev().enumerate()
+        {
+            let size = T::payload_size(&cached.payload) as usize;
+            let fits = kept_items < self.max_items
+                && kept_size + size <= self.capacity;
+            if self.is_evictable(cached) && !fits {
+                break;
+            }
+            kept_size += size;
+            oldest_kept = Some(log_id);
+        }
+
+        let evicted = match oldest_kept.cloned() {
+            Some(log_id) => {
+                let kept = self.cache.split_off(&log_id);
+                std::mem::replace(&mut self.cache, kept)
+            }
+            None => std::mem::take(&mut self.cache),
+        };
+        self.size = kept_size;
+
+        if evicted.len() < DROP_ON_THREAD_MIN {
+            return;
+        }
+        // If the thread cannot be spawned, the closure and the entries it
+        // owns are dropped here instead.
+        let _ = std::thread::Builder::new()
+            .name("raft-log-evict".to_string())
+            .spawn(move || drop(evicted));
     }
 
     /// Evict all evictable entries regardless of cache fullness.
@@ -125,6 +184,11 @@ impl<T: Types> PayloadCache<T> {
 
     fn need_evict(&self) -> bool {
         self.cache.len() > self.max_items || self.size > self.capacity
+    }
+
+    /// Whether the cache is over its limits and its oldest entry may leave.
+    fn can_evict(&self) -> bool {
+        self.need_evict() && self.first_is_evictable()
     }
 
     fn first_is_evictable(&self) -> bool {
@@ -178,7 +242,7 @@ impl<T: Types> PayloadCache<T> {
 #[cfg(test)]
 mod tests {
     use crate::ChunkId;
-    use crate::raft_log::state_machine::payload_cache::MAX_EVICT_PER_INSERT;
+    use crate::raft_log::state_machine::payload_cache::DROP_ON_THREAD_MIN;
     use crate::raft_log::state_machine::payload_cache::PayloadCache;
     use crate::testing::TestTypes;
 
@@ -293,11 +357,10 @@ mod tests {
         assert_eq!(cache.get(&(2, 1)), Some("replacement".to_string()));
     }
 
-    /// A backlog that becomes evictable at once, such as a persisted
-    /// chunk's payloads, leaves the cache at most `MAX_EVICT_PER_INSERT`
-    /// entries per insert.
+    /// A backlog that becomes evictable at once, such as a persisted chunk's
+    /// payloads, leaves the cache in the next insert.
     #[test]
-    fn test_evict_at_most_a_bounded_number_per_insert() {
+    fn test_evict_a_backlog_at_once() {
         let mut cache = PayloadCache::<TestTypes>::new(2, 1000);
 
         for i in 0..20 {
@@ -308,22 +371,85 @@ mod tests {
         cache.set_evictable_before(ChunkId(10));
 
         cache.insert((1, 20), ChunkId(10), "x".to_string());
-        assert_eq!(cache.item_count(), 21 - MAX_EVICT_PER_INSERT);
-        assert_eq!(cache.get(&(1, 7)), None);
-        assert_eq!(cache.get(&(1, 8)), Some("x".to_string()));
+        assert_eq!(cache.item_count(), 2, "one insert evicts the backlog");
+        assert_eq!(cache.get(&(1, 18)), None);
+        assert_eq!(cache.get(&(1, 19)), Some("x".to_string()));
+        assert_eq!(cache.get(&(1, 20)), Some("x".to_string()));
+        assert_eq!(cache.total_size(), 2);
+    }
 
-        cache.insert((1, 21), ChunkId(10), "x".to_string());
-        assert_eq!(cache.item_count(), 22 - 2 * MAX_EVICT_PER_INSERT);
+    #[test]
+    fn test_evict_a_backlog_within_capacity() {
+        let mut cache = PayloadCache::<TestTypes>::new(100, 10);
 
-        cache.insert((1, 22), ChunkId(10), "x".to_string());
+        for i in 0..20 {
+            cache.insert((1, i), ChunkId(0), "xx".to_string());
+        }
+        cache.set_evictable_before(ChunkId(10));
+
+        cache.insert((1, 20), ChunkId(10), "xxx".to_string());
+        assert_eq!(
+            cache.item_count(),
+            4,
+            "3 bytes of the open chunk and the newest 6 bytes that fit"
+        );
+        assert_eq!(cache.get(&(1, 16)), None);
+        assert_eq!(cache.get(&(1, 17)), Some("xx".to_string()));
+        assert_eq!(cache.total_size(), 9);
+    }
+
+    #[test]
+    fn test_evict_a_backlog_keeps_the_open_chunk() {
+        let mut cache = PayloadCache::<TestTypes>::new(2, 1000);
+
+        for i in 0..20 {
+            cache.insert((1, i), ChunkId(0), "x".to_string());
+        }
+        cache.set_evictable_before(ChunkId(10));
+        for i in 20..23 {
+            cache.insert((1, i), ChunkId(10), "x".to_string());
+        }
         assert_eq!(
             cache.item_count(),
             3,
-            "only the open chunk's payloads are left"
+            "only the open chunk's payloads are left, over the limit"
         );
         assert_eq!(cache.get(&(1, 19)), None);
         assert_eq!(cache.get(&(1, 20)), Some("x".to_string()));
         assert_eq!(cache.total_size(), 3);
+    }
+
+    #[test]
+    fn test_evict_a_large_backlog() {
+        let n = (DROP_ON_THREAD_MIN * 3) as u64;
+        let mut cache = PayloadCache::<TestTypes>::new(100, 1 << 20);
+
+        for i in 0..n {
+            cache.insert((1, i), ChunkId(0), "x".to_string());
+        }
+        cache.set_evictable_before(ChunkId(10));
+
+        cache.insert((1, n), ChunkId(10), "x".to_string());
+        assert_eq!(cache.item_count(), 100);
+        assert_eq!(cache.get(&(1, n - 100)), None);
+        assert_eq!(cache.get(&(1, n - 99)), Some("x".to_string()));
+        assert_eq!(cache.total_size(), 100);
+    }
+
+    #[test]
+    fn test_evict_a_small_backlog_one_by_one() {
+        let mut cache = PayloadCache::<TestTypes>::new(10, 1000);
+
+        for i in 0..15 {
+            cache.insert((1, i), ChunkId(0), "x".to_string());
+        }
+        cache.set_evictable_before(ChunkId(10));
+
+        cache.insert((1, 15), ChunkId(10), "x".to_string());
+        assert_eq!(cache.item_count(), 10);
+        assert_eq!(cache.get(&(1, 5)), None);
+        assert_eq!(cache.get(&(1, 6)), Some("x".to_string()));
+        assert_eq!(cache.total_size(), 10);
     }
 
     #[test]
