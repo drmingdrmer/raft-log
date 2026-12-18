@@ -9,7 +9,6 @@ authors = [
 categories = ["algorithms", "data-structures"]
 description = "Raft log implementation"
 documentation = "https://docs.rs/raft-log"
-homepage = "https://github.com/drmingdrmer/raft-log"
 keywords = ["raft", "log"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/drmingdrmer/raft-log"
