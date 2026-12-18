@@ -75,6 +75,10 @@ pub fn build_sample_data(
     rl.append(logs)?;
 
     rl.commit((1, 2))?;
+    // The FlushWorker marks closed chunks persisted on its own thread, and a
+    // purge frees only the cached payloads of persisted chunks. Waiting for it
+    // makes the purge below free (1, 0) and (1, 1) on every run.
+    rl.wait_worker_idle()?;
     rl.purge((1, 1))?;
     blocking_flush(rl)?;
 
